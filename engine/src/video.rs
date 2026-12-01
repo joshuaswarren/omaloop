@@ -176,7 +176,7 @@ impl VideoJob {
                 .unwrap_or("export"),
             bpm,
         );
-        pattern.merge(pattern_value);
+        pattern.merge(pattern_value)?;
         let aspect = one_of(
             object
                 .get("aspect")

@@ -49,7 +49,7 @@ Item {
   readonly property string keyName: ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"][(9 + transpose) % 12] + "m"
   property bool shortcutsOpen: false
   readonly property string shortcutsKeyLabel: "F1"
-  property bool shareMenuOpen: false
+  property Item openHeaderMenu: null
   property bool copyLinkPending: false
   property bool libraryOpen: false
   property var libraryNames: []
@@ -57,6 +57,9 @@ Item {
   property var grid: ({
     kick: [], snare: [], hat: [], ohat: [], bass: [], lead: []
   })
+  readonly property int maxVelocity: 127
+  property var velocities: []
+  property var velocityFeedback: null
   property int cursorRow: 0
   property int cursorCol: 0
   property string statusText: ""
@@ -128,6 +131,7 @@ Item {
         { label: "Copy loop link", keys: ["Ctrl", "+", "C"] },
         { label: "Load loop from clipboard", keys: ["Ctrl", "+", "V"] },
         { label: "Export four bars as WAV", keys: ["Shift", "+", "E"] },
+        { label: "Export one bar as MIDI", keys: ["Shift", "+", "M"] },
         { label: "Open video export", keys: ["Shift", "+", "V"] }
       ]}
     ],
@@ -138,6 +142,8 @@ Item {
         { label: "Toggle selected step", keys: ["Enter", "or", "X"] },
         { label: "Toggle steps 1–16 in selected row", keys: root.stepKeys.map(key => String.fromCharCode(key)), multiline: true },
         { label: "Bass / lead note down or up", keys: ["[", "]"] },
+        { label: "Adjust selected note velocity", keys: ["Shift", "+", "↑", "or", "↓"] },
+        { label: "Adjust hovered pad velocity", keys: ["Shift", "+", "Scroll"] },
         { label: "Randomize selected row", keys: ["Shift", "+", "R"] },
         { label: "Clear selected row", keys: ["Del", "or", "Backspace", "or", "Shift", "+", "C"] }
       ]},
@@ -178,7 +184,7 @@ Item {
     if (payload.play === true) send({ cmd: "play" })
     if (payload.preset || payload.code || payload.play) send({ cmd: "dump" })
   }
-  function close() { root.shareMenuOpen = false; root.opened = false }
+  function close() { root.openHeaderMenu = null; root.opened = false }
 
   // Keyboard focus follows `opened`, not `visible` (the window stays mapped
   // during the slide-up). While the panel is down it holds the keyboard
@@ -384,6 +390,17 @@ Item {
     var msg
     try { msg = JSON.parse(line) } catch (e) { return }
     if (msg.event === "step") { root.playhead = msg.index; root.playing = true; return }
+    if (msg.event === "pattern_loaded") {
+      root.applyTheme()
+      root.send({ cmd: "dump" })
+      root.status(msg.name ? "Loaded " + msg.name : "Loaded shared loop")
+      return
+    }
+    if (msg.event === "velocity") {
+      root.velocityFeedback = msg
+      velocityFeedbackClear.restart()
+      return
+    }
     if (msg.event === "state") {
       var g = ({})
       for (var i = 0; i < root.rows.length; i++) {
@@ -391,6 +408,7 @@ Item {
         g[id] = Array.isArray(msg[id]) ? msg[id].slice() : []
       }
       root.grid = g
+      root.velocities = Array.isArray(msg.velocities) ? msg.velocities : []
       root.playing = msg.playing === true
       if (!root.playing) root.playhead = -1
       root.bpm = msg.bpm; root.swing = msg.swing; root.volume = msg.volume
@@ -417,7 +435,18 @@ Item {
       if (root.librarySel >= root.libraryNames.length) root.librarySel = root.libraryNames.length - 1
       return
     }
-    if (msg.event === "exported") { root.status("Exported " + String(msg.path).replace(Quickshell.env("HOME"), "~")); return }
+    if (msg.event === "exported") {
+      const path = String(msg.path)
+      root.status("Exported " + path.replace(Quickshell.env("HOME"), "~"))
+      Quickshell.execDetached(["xdg-open", path.slice(0, path.lastIndexOf("/"))])
+      return
+    }
+    if (msg.event === "midi_exported") {
+      const folder = String(msg.path)
+      root.status("MIDI exported to " + folder.replace(Quickshell.env("HOME"), "~"))
+      Quickshell.execDetached(["xdg-open", folder])
+      return
+    }
     if (msg.event === "error") root.status(String(msg.message))
   }
 
@@ -473,7 +502,8 @@ Item {
       drive: Number(root.tone.drive), sub: Number(root.tone.sub), transpose: Number(root.transpose),
       kick: (root.grid.kick || []).slice(), snare: (root.grid.snare || []).slice(),
       hat: (root.grid.hat || []).slice(), ohat: (root.grid.ohat || []).slice(),
-      bass: (root.grid.bass || []).slice(), lead: (root.grid.lead || []).slice()
+      bass: (root.grid.bass || []).slice(), lead: (root.grid.lead || []).slice(),
+      velocities: root.velocities.map(row => row.slice())
     }
   }
   function nextVideoJobId() {
@@ -704,6 +734,9 @@ Item {
     return col < arr.length ? arr[col] : 0
   }
   function toggleCell(rowIdx, col) {
+    const feedback = root.velocityFeedback
+    if (feedback && feedback.row === rowIdx && feedback.index === col)
+      root.velocityFeedback = null
     var r = root.rows[rowIdx]
     if (r.kind === "drum") send({ cmd: "step", track: r.id, index: col, on: !cellOn(rowIdx, col) })
     else send({ cmd: "note", track: r.id, index: col, note: cellOn(rowIdx, col) ? 0 : r.root + 12 })
@@ -722,6 +755,30 @@ Item {
     send({ cmd: "note", track: r.id, index: col, note: ladder[next] })
     send({ cmd: "dump" })
   }
+  ////////////////////////////////////////////////////////////////////////////
+  // Pad velocity feedback
+  //
+  // Pad color shows the stored velocity. The latest edit briefly uses the
+  // pad's label for the percentage returned by the engine.
+  ////////////////////////////////////////////////////////////////////////////
+  function adjustVelocity(row, col, direction) {
+    send({ cmd: "velocity", track: root.rows[row].id, index: col, direction: direction })
+    send({ cmd: "dump" })
+  }
+  function padColor(row, col, playhead) {
+    const velocity = root.velocities[row]?.[col] ?? root.maxVelocity
+    const level = velocity / root.maxVelocity
+    const base = playhead ? root.foreground : root.accent
+    return Qt.darker(base, 1 + 1.25 * (1 - level))
+  }
+  function padLabelColor(fill) {
+    // Compare black and white text using the fill's relative luminance.
+    const linear = channel => channel <= 0.04045 ? channel / 12.92 : Math.pow((channel + 0.055) / 1.055, 2.4)
+    const luminance = 0.2126 * linear(fill.r) + 0.7152 * linear(fill.g) + 0.0722 * linear(fill.b)
+    return luminance > 0.179 ? "#000000" : "#ffffff"
+  }
+  Timer { id: velocityFeedbackClear; interval: 850; onTriggered: root.velocityFeedback = null }
+
   function noteName(n) {
     var names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
     return names[n % 12] + (Math.floor(n / 12) - 1)
@@ -738,12 +795,24 @@ Item {
   }
   function randomRow() { send({ cmd: "random", track: root.rows[root.cursorRow].id }); send({ cmd: "dump" }) }
   function clearRow() { send({ cmd: "clear", track: root.rows[root.cursorRow].id }); send({ cmd: "dump" }) }
+  ////////////////////////////////////////////////////////////////////////////
+  // WAV and MIDI export requests
+  //
+  // The menu and shortcuts use these same functions to export the current
+  // engine pattern and show progress until the engine reports the result.
+  ////////////////////////////////////////////////////////////////////////////
   function exportLoop() {
+    if (!engine.running) { root.status("Build or start the engine before exporting"); return }
     var d = new Date()
     var stamp = d.getFullYear() + "" + ("0" + (d.getMonth() + 1)).slice(-2) + ("0" + d.getDate()).slice(-2)
       + "-" + ("0" + d.getHours()).slice(-2) + ("0" + d.getMinutes()).slice(-2) + ("0" + d.getSeconds()).slice(-2)
     send({ cmd: "export", path: root.exportDir + "/" + root.preset + "-" + stamp + ".wav", bars: 4 })
     root.status("Rendering 4 bars…")
+  }
+  function exportMidi() {
+    if (!engine.running) { root.status("Build or start the engine before exporting"); return }
+    send({ cmd: "export_midi", directory: root.exportDir })
+    root.status("Exporting MIDI…")
   }
   ////////////////////////////////////////////////////////////////////////////
   // Loop links and saved loops
@@ -780,9 +849,6 @@ Item {
     var m = /([A-Za-z0-9_-]{64})/.exec(text)
     if (!m) { root.status("No omaloop loop code in the clipboard"); return }
     send({ cmd: "load", code: m[1] })
-    send({ cmd: "dump" })
-    root.applyTheme()
-    root.status("Loaded shared loop")
   }
   function openLibrary(prefill) {
     root.libraryOpen = true
@@ -798,8 +864,7 @@ Item {
   }
   function openSaved(i) {
     if (i < 0 || i >= root.libraryNames.length) return
-    send({ cmd: "open", name: root.libraryNames[i] }); applyTheme()
-    root.status("Loaded " + root.libraryNames[i])
+    send({ cmd: "open", name: root.libraryNames[i] })
     closeLibrary()
   }
   function deleteSaved(i) {
@@ -832,8 +897,8 @@ Item {
       return
     }
     event.accepted = true
-    if (root.shareMenuOpen) {
-      root.shareMenuOpen = false
+    if (root.openHeaderMenu) {
+      root.openHeaderMenu = null
       if (k === Qt.Key_Escape) return
     }
     if (k === Qt.Key_F1 && event.modifiers === Qt.NoModifier) {
@@ -856,8 +921,12 @@ Item {
     if (k === Qt.Key_Space) { togglePlay(); return }
     if (k === Qt.Key_Left) { moveCursor(0, -1); return }
     if (k === Qt.Key_Right) { moveCursor(0, 1); return }
-    if (k === Qt.Key_Up) { moveCursor(-1, 0); return }
-    if (k === Qt.Key_Down) { moveCursor(1, 0); return }
+    if (k === Qt.Key_Up || k === Qt.Key_Down) {
+      const direction = k === Qt.Key_Up ? 1 : -1
+      if (shift) adjustVelocity(root.cursorRow, root.cursorCol, direction)
+      else moveCursor(-direction, 0)
+      return
+    }
     if (k === Qt.Key_Return || k === Qt.Key_Enter || k === Qt.Key_X) { toggleCell(root.cursorRow, root.cursorCol); return }
     if (k === Qt.Key_BracketLeft) { transposeNote(root.cursorRow, root.cursorCol, -1); return }
     if (k === Qt.Key_BracketRight) { transposeNote(root.cursorRow, root.cursorCol, 1); return }
@@ -869,11 +938,12 @@ Item {
     if (k === Qt.Key_Equal || k === Qt.Key_Plus) { setVolume(root.volume + 0.05); return }
     if (k === Qt.Key_Delete || k === Qt.Key_Backspace) { clearRow(); return }
     if (k >= Qt.Key_1 && k <= Qt.Key_6) { root.cursorRow = k - Qt.Key_1; return }
+    if (k === Qt.Key_E && shift) { exportLoop(); return }
+    if (k === Qt.Key_M && shift) { exportMidi(); return }
     var si = root.stepKeys.indexOf(k)
     if (si >= 0) {
       if (k === Qt.Key_P && shift) { nextPreset(); return }
       if (k === Qt.Key_R && shift) { randomRow(); return }
-      if (k === Qt.Key_E && shift) { exportLoop(); return }
       if (k === Qt.Key_G && shift) { nextVariation(); return }
       root.cursorCol = si
       toggleCell(root.cursorRow, si)
@@ -1174,22 +1244,25 @@ Item {
       }
 
       //////////////////////////////////////////////////////////////////////////
-      // Share menu
+      // Share and Export menus
       //
-      // The menu overlays the grid below Share so opening it leaves the
-      // resting layout in place. Clicking outside dismisses it.
+      // Both menus overlay the grid below their header control. They share
+      // the same layout, hover feedback, and click-outside dismissal.
       //////////////////////////////////////////////////////////////////////////
       Item {
         anchors.fill: parent
-        visible: root.shareMenuOpen
+        visible: root.openHeaderMenu !== null
         z: 10
 
-        MouseArea { anchors.fill: parent; onClicked: root.shareMenuOpen = false }
+        MouseArea { anchors.fill: parent; onClicked: root.openHeaderMenu = null }
 
         Rectangle {
-          x: panelContent.x + headerActions.x + shareControl.x - 8
-          y: panelContent.y + headerActions.y + shareControl.y + shareControl.height + 4
-          width: 164
+          readonly property bool exporting: root.openHeaderMenu === exportControl
+          x: root.openHeaderMenu ? Math.min(parent.width - width - 8,
+                panelContent.x + headerActions.x + root.openHeaderMenu.x - 8) : 0
+          y: root.openHeaderMenu ? panelContent.y + headerActions.y
+                + root.openHeaderMenu.y + root.openHeaderMenu.height + 4 : 0
+          width: exporting ? 184 : 164
           height: choices.implicitHeight + 10
           radius: 7
           color: Qt.tint(root.background, root.tint(root.foreground, 0.04))
@@ -1203,10 +1276,15 @@ Item {
             anchors.margins: 5
 
             Repeater {
-              model: ["Copy loop link", "Export video"]
+              model: root.openHeaderMenu === exportControl ? [
+                { label: "Export WAV", shortcut: "Shift+E", action: root.exportLoop },
+                { label: "Export MIDI", shortcut: "Shift+M", action: root.exportMidi }
+              ] : [
+                { label: "Copy loop link", shortcut: "", action: root.copyLink },
+                { label: "Export video", shortcut: "", action: root.requestVideoDialog }
+              ]
               delegate: Rectangle {
-                required property int index
-                required property string modelData
+                required property var modelData
                 width: choices.width
                 height: 28
                 radius: 4
@@ -1216,9 +1294,19 @@ Item {
                   anchors.left: parent.left
                   anchors.leftMargin: 9
                   anchors.verticalCenter: parent.verticalCenter
-                  text: parent.modelData
+                  text: parent.modelData.label
                   color: root.foreground
                   font.pixelSize: 12
+                  font.family: Commons.Style.fontFamily
+                }
+                Text {
+                  anchors.right: parent.right
+                  anchors.rightMargin: 9
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: parent.modelData.shortcut
+                  color: root.foreground
+                  opacity: 0.7
+                  font.pixelSize: 11
                   font.family: Commons.Style.fontFamily
                 }
                 MouseArea {
@@ -1227,9 +1315,9 @@ Item {
                   hoverEnabled: true
                   cursorShape: Qt.PointingHandCursor
                   onClicked: {
-                    root.shareMenuOpen = false
-                    if (parent.index === 0) root.copyLink()
-                    else root.requestVideoDialog()
+                    const action = parent.modelData.action
+                    root.openHeaderMenu = null
+                    action()
                   }
                 }
               }
@@ -1691,11 +1779,11 @@ Item {
               anchors.verticalCenter: parent.verticalCenter
               id: shareControl
               text: "share"
-              color: root.shareMenuOpen ? root.accent : root.foreground
+              color: root.openHeaderMenu === shareControl ? root.accent : root.foreground
               opacity: 0.8
               font.pixelSize: 12
               font.family: Commons.Style.fontFamily
-              MouseArea { anchors.fill: parent; anchors.margins: -4; cursorShape: Qt.PointingHandCursor; onClicked: { root.closeLibrary(); root.shareMenuOpen = true } }
+              MouseArea { anchors.fill: parent; anchors.margins: -4; cursorShape: Qt.PointingHandCursor; onClicked: { root.closeLibrary(); root.openHeaderMenu = shareControl } }
             }
             // library
             Text {
@@ -1707,15 +1795,15 @@ Item {
               font.family: Commons.Style.fontFamily
               MouseArea { anchors.fill: parent; anchors.margins: -4; cursorShape: Qt.PointingHandCursor; onClicked: root.libraryOpen ? root.closeLibrary() : root.openLibrary(false) }
             }
-            // legacy WAV export (Shift+E remains unchanged)
             Text {
+              id: exportControl
               anchors.verticalCenter: parent.verticalCenter
               text: "export"
-              color: root.foreground
+              color: root.openHeaderMenu === exportControl ? root.accent : root.foreground
               opacity: 0.8
               font.pixelSize: 12
               font.family: Commons.Style.fontFamily
-              MouseArea { anchors.fill: parent; anchors.margins: -4; cursorShape: Qt.PointingHandCursor; onClicked: root.exportLoop() }
+              MouseArea { anchors.fill: parent; anchors.margins: -4; cursorShape: Qt.PointingHandCursor; onClicked: { root.closeLibrary(); root.openHeaderMenu = exportControl } }
             }
             // stop
             Text {
@@ -1785,10 +1873,12 @@ Item {
                   readonly property bool on: root.cellOn(rowItem.index, index)
                   readonly property bool isPlayhead: root.playhead === index
                   readonly property bool isCursor: root.cursorRow === rowItem.index && root.cursorCol === index
+                  readonly property bool showsVelocity: root.velocityFeedback !== null
+                    && root.velocityFeedback.row === rowItem.index && root.velocityFeedback.index === index
                   width: root.cellW
                   height: root.cellH
                   radius: 4
-                  color: on ? (isPlayhead ? root.foreground : root.accent)
+                  color: on ? root.padColor(rowItem.index, index, isPlayhead)
                             : root.tint(root.foreground, isPlayhead ? 0.22 : (Math.floor(index / 4) % 2 === 0 ? 0.08 : 0.05))
                   border.width: isCursor ? 2 : 0
                   border.color: root.foreground
@@ -1796,9 +1886,10 @@ Item {
 
                   Text {
                     anchors.centerIn: parent
-                    visible: rowItem.modelData.kind === "note" && cell.on
-                    text: root.noteName(root.noteAt(rowItem.index, cell.index))
-                    color: root.background
+                    visible: cell.on && (cell.showsVelocity || rowItem.modelData.kind === "note")
+                    text: cell.showsVelocity ? root.velocityFeedback.percent + "%"
+                                             : root.noteName(root.noteAt(rowItem.index, cell.index))
+                    color: root.padLabelColor(cell.color)
                     font.pixelSize: 10
                     font.bold: true
                     font.family: Commons.Style.fontFamily
@@ -1809,6 +1900,11 @@ Item {
                     cursorShape: Qt.PointingHandCursor
                     onClicked: { root.cursorRow = rowItem.index; root.cursorCol = cell.index; root.toggleCell(rowItem.index, cell.index) }
                     onWheel: function(w) {
+                      if ((w.modifiers & Qt.ShiftModifier) !== 0) {
+                        const delta = w.angleDelta.y || w.angleDelta.x
+                        if (delta !== 0) root.adjustVelocity(rowItem.index, cell.index, delta > 0 ? 1 : -1)
+                        return
+                      }
                       root.cursorRow = rowItem.index; root.cursorCol = cell.index
                       root.transposeNote(rowItem.index, cell.index, w.angleDelta.y > 0 ? 1 : -1)
                     }
