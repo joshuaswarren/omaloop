@@ -32,7 +32,7 @@ omarchy plugin add https://github.com/joshuaswarren/omaloop --enable
 
 The first line clones this repo the standard Omarchy way. The second builds the engine (needs [Rust](https://rustup.rs)) and registers the `omaloop://` link handler. With `--bind` it also adds SUPER+ALT+L to `~/.config/hypr/bindings.lua`. Leave `--bind` off and it prints the line for you instead. Skip the script and the panel shows a Build button that runs the same `cargo build`.
 
-Requires Omarchy 4 (Quattro), Rust 1.75+, and `wl-clipboard` (already on Omarchy).
+Requires Omarchy 4 (Quattro), Rust 1.87+, and `wl-clipboard` (already on Omarchy).
 
 ## Remove
 
