@@ -92,8 +92,14 @@ fn clip(
         previous_end = end;
     }
 
+    // REAPER can trim trailing silence when EndOfTrack is the only event at
+    // the bar line. Empty text keeps the clip length without sounding a note.
     track.push(TrackEvent {
         delta: (LOOP_END - previous_end).into(),
+        kind: TrackEventKind::Meta(MetaMessage::Text(b"")),
+    });
+    track.push(TrackEvent {
+        delta: 0.into(),
         kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
     });
     let header = Header::new(Format::SingleTrack, Timing::Metrical(TICKS_PER_BEAT.into()));
@@ -258,15 +264,15 @@ mod tests {
         assert_eq!(midi.header.timing, Timing::Metrical(960.into()));
         assert_eq!(midi.tracks.len(), 1);
         let track = &midi.tracks[0];
-        assert_eq!(track.len(), 2 + 2 * expected_notes.len());
+        assert_eq!(track.len(), 3 + 2 * expected_notes.len());
         assert_eq!(track[0].delta.as_int(), 0);
         assert_eq!(
             track[0].kind,
             TrackEventKind::Meta(MetaMessage::Tempo(500_000.into()))
         );
         let mut tick = 0;
-        for (events, &(key, velocity, start, end)) in track[1..].chunks_exact(2).zip(expected_notes)
-        {
+        for (index, &(key, velocity, start, end)) in expected_notes.iter().enumerate() {
+            let events = &track[1 + 2 * index..];
             tick += events[0].delta.as_int();
             assert_eq!(tick, start, "{path:?}");
             assert_eq!(
@@ -292,9 +298,12 @@ mod tests {
                 },
             );
         }
+        let clip_end = &track[track.len() - 2];
+        assert_eq!(clip_end.kind, TrackEventKind::Meta(MetaMessage::Text(b"")));
+        assert_eq!(tick + clip_end.delta.as_int(), 3840);
         let last = track.last().unwrap();
         assert_eq!(last.kind, TrackEventKind::Meta(MetaMessage::EndOfTrack));
-        assert_eq!(tick + last.delta.as_int(), 3840);
+        assert_eq!(last.delta.as_int(), 0);
     }
 
     #[test]
