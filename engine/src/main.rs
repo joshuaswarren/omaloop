@@ -24,6 +24,7 @@
 //!           {"event":"code","code":..}      {"event":"library","names":[..]}
 //!           {"event":"exported","path":..}  {"event":"error","message":..}
 //!           {"event":"midi_exported","path":..}
+//!           {"event":"pattern_loaded","name":..}  (name is omitted for a share code)
 //!
 //! Loop code: 48 bytes, base64url. v1 layout: [0]=1, [1..9)=4 drum masks u16 LE,
 //! [9..41)=32 MIDI notes (bass then lead), [41]=bpm-40, [42]=swing, [43..47)=
@@ -874,6 +875,7 @@ impl Engine {
                             let volume = self.pattern.volume;
                             self.pattern = p;
                             self.pattern.volume = volume;
+                            self.emit(json!({"event": "pattern_loaded"}));
                             return true;
                         }
                         Err(e) => {
@@ -926,6 +928,7 @@ impl Engine {
                         pattern.preset = name;
                         pattern.volume = self.pattern.volume;
                         self.pattern = pattern;
+                        self.emit(json!({"event": "pattern_loaded", "name": self.pattern.preset}));
                         true
                     }
                     None => { self.emit(json!({"event": "error", "message": format!("no saved loop named {name}")})); false }

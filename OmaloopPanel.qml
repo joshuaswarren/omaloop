@@ -390,6 +390,12 @@ Item {
     var msg
     try { msg = JSON.parse(line) } catch (e) { return }
     if (msg.event === "step") { root.playhead = msg.index; root.playing = true; return }
+    if (msg.event === "pattern_loaded") {
+      root.applyTheme()
+      root.send({ cmd: "dump" })
+      root.status(msg.name ? "Loaded " + msg.name : "Loaded shared loop")
+      return
+    }
     if (msg.event === "velocity") {
       root.velocityFeedback = msg
       velocityFeedbackClear.restart()
@@ -843,9 +849,6 @@ Item {
     var m = /([A-Za-z0-9_-]{64})/.exec(text)
     if (!m) { root.status("No omaloop loop code in the clipboard"); return }
     send({ cmd: "load", code: m[1] })
-    send({ cmd: "dump" })
-    root.applyTheme()
-    root.status("Loaded shared loop")
   }
   function openLibrary(prefill) {
     root.libraryOpen = true
@@ -861,8 +864,7 @@ Item {
   }
   function openSaved(i) {
     if (i < 0 || i >= root.libraryNames.length) return
-    send({ cmd: "open", name: root.libraryNames[i] }); applyTheme()
-    root.status("Loaded " + root.libraryNames[i])
+    send({ cmd: "open", name: root.libraryNames[i] })
     closeLibrary()
   }
   function deleteSaved(i) {
