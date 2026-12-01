@@ -41,7 +41,7 @@ Requires Omarchy 4 (Quattro), Rust 1.75+, and `wl-clipboard` (already on Omarchy
 omarchy plugin remove io.github.joshuaswarren.omaloop
 ```
 
-The first line removes the link handler and the keybinding it added. The second removes the plugin. Your loops in `~/.config/omaloop`, WAV exports in `~/Music/omaloop`, and videos in `~/Videos/omaloop` are left for you to keep or delete.
+The first line removes the link handler and the keybinding it added. The second removes the plugin. Your loops in `~/.config/omaloop`, WAV and MIDI exports in `~/Music/omaloop`, and videos in `~/Videos/omaloop` are left for you to keep or delete.
 
 ## What a theme becomes
 
@@ -74,6 +74,8 @@ Custom themes get a loop too. Switching theme saves the outgoing loop to your li
 |---|---|
 | `Space` | play / pause |
 | arrows | move the cursor |
+| `Shift+Up` / `Shift+Down` | raise / lower the selected note's velocity by 10 percentage points |
+| `Shift` + mouse wheel | raise / lower the note under the pointer by 10 percentage points |
 | `Enter` or `X` | toggle the cell under the cursor |
 | `Q W E R T Y U I O P A S D F G H` | toggle steps 1-16 in the cursor's row |
 | `1` - `6` | jump to a row |
@@ -85,7 +87,9 @@ Custom themes get a loop too. Switching theme saves the outgoing loop to your li
 | `Shift+P` | cycle the hand-made presets (y2k, acid, minimal, breaks) |
 | `Shift+R` | randomize the cursor's row (drums by density, notes in scale) |
 | `Shift+C` or `Delete` | clear the cursor's row |
-| `Shift+E` | export 4 bars to `~/Music/omaloop/<name>-<time>.wav` (legacy behavior) |
+| click `export` | choose **Export WAV** or **Export MIDI** |
+| `Shift+E` | export 4 bars to `~/Music/omaloop/<name>-<time>.wav` |
+| `Shift+M` | export one bar as a MIDI file per row with notes |
 | `Shift+V` | open the video export dialog |
 | `F1` | show or hide the keyboard shortcuts |
 | click `share` | choose **Copy loop link** or **Export video** |
@@ -96,6 +100,14 @@ Custom themes get a loop too. Switching theme saves the outgoing loop to your li
 | `Esc` | hide (the loop keeps playing; the red square stops it) |
 
 Mouse works too: click a cell, scroll on a note cell to transpose, click the preset name to cycle, scroll on swing or volume. While the panel is down it owns the keyboard, like Omarchy's menus. Nothing you play leaks into the window underneath.
+
+Velocity applies to each drum hit and pitched note. New notes start at 100% (MIDI velocity 127). Lower velocities make the pad darker and the note quieter, down to MIDI velocity 1. The pad briefly shows the new percentage, then returns to its pitch label or clears the label for a drum. Turning a step off and back on resets it to 100%. Saved loops and WAV, video, and MIDI exports keep the edited levels. Share links play at the default velocity.
+
+## Export WAV and MIDI
+
+When a WAV or MIDI export finishes, Omaloop opens its folder in your file browser.
+
+Choose **Export MIDI** or press `Shift+M`. Import the MIDI files at the same position in your DAW and assign an instrument to each row. Each file carries the loop tempo, swing, and the same one-bar boundary. Bass and lead notes each last one step. The four drum rows use General MIDI channel 10.
 
 ## Share a loop
 
@@ -115,7 +127,8 @@ The v1 share code is intentionally compact, not a complete export snapshot: drum
 |---|---|
 | `~/.config/omaloop/pattern.json` | the current loop, written on every change |
 | `~/.config/omaloop/patterns/<name>.json` | your library |
-| `~/Music/omaloop/*.wav` | legacy WAV exports |
+| `~/Music/omaloop/*.wav` | four-bar WAV exports |
+| `~/Music/omaloop/midi-YYYYMMDD-HHMMSS/*.mid` | one-bar MIDI clips grouped by export using local time |
 | `~/Videos/omaloop/*.mp4` | finished-loop video exports |
 | `~/.local/share/applications/omaloop.desktop` | the `omaloop://` handler, written by `install.sh` |
 | `~/.config/hypr/bindings.lua` | one appended `o.bind` line, only with `install.sh --bind` |
@@ -124,7 +137,7 @@ The v1 share code is intentionally compact, not a complete export snapshot: drum
 
 Written for anyone reviewing this plugin before enabling it.
 
-- The panel (`OmaloopPanel.qml`) spawns the realtime child process `engine/target/release/omaloop-engine` and, only for a requested video, one separate export instance. It is built from the Rust source in this repo with `cargo build --locked`. Dependencies are pinned in `engine/Cargo.lock`: cpal (audio), hound (WAV), serde_json, parking_lot, libc for owned-child cleanup, and fontdue for video text. The engines read stdin and write structured stdout, the state/library files, and requested artifacts.
+- The panel (`OmaloopPanel.qml`) spawns the realtime child process `engine/target/release/omaloop-engine` and, only for a requested video, one separate export instance. It is built from the Rust source in this repo with `cargo build --locked`. Dependencies are pinned in `engine/Cargo.lock`: cpal (audio), hound (WAV), midly (MIDI), serde_json, parking_lot, libc for owned-child cleanup, and fontdue for video text. The engines read stdin and write structured stdout, the state/library files, and requested artifacts.
 - The panel also runs `test`, `cargo build --release --locked` (Build button only), `wl-copy` (sharing), and `wl-paste -n` (Ctrl+V). For a video preview or export it resolves the Omarchy font with `fc-match` (falling back to built-in bitmap text if unavailable), probes `ffmpeg`, may launch the visible `omarchy-pkg-add ffmpeg` terminal only after confirmation, runs a separate renderer, removes superseded preview files, and uses `xdg-open` and the optional `localsend-cli` handoff. It reads `~/.local/state/omarchy/current/theme.name` to show the theme name.
 - `bin/omaloop-open` is the `omaloop://` handler. It extracts a 64-character `[A-Za-z0-9_-]` code from the URL and calls `omarchy-shell shell summon` with it. It ignores anything else.
 - `install.sh` runs only when you run it. No sudo or pkexec is required. It never downloads a script and only writes the files listed above. `--uninstall` reverses it.
@@ -165,6 +178,7 @@ cd engine && cargo build --release
 {"cmd":"save","name":"friday"}
 {"cmd":"list"}
 {"cmd":"export","path":"/tmp/loop.wav","bars":8}
+{"cmd":"export_midi","directory":"/tmp/omaloop"}
 {"cmd":"dump"}
 ```
 

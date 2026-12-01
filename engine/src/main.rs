@@ -9,6 +9,7 @@
 //!           {"cmd":"volume","value":0.8}
 //!           {"cmd":"step","track":"kick","index":0,"on":true}
 //!           {"cmd":"note","track":"lead","index":0,"note":57}   (MIDI, 0 = rest)
+//!           {"cmd":"velocity","track":"lead","index":0,"direction":-1}
 //!           {"cmd":"tone","cutoff":0.4,"detune":0.6,"drive":0.3,"sub":0.5}
 //!           {"cmd":"clear","track":"lead"}   {"cmd":"random","track":"bass"}
 //!           {"cmd":"preset","name":"acid"}   {"cmd":"load", ...pattern fields}
@@ -17,10 +18,12 @@
 //!           {"cmd":"save","name":"my loop"}  {"cmd":"open","name":"my loop"}
 //!           {"cmd":"delete","name":"my loop"} {"cmd":"list"}
 //!           {"cmd":"export","path":"/tmp/x.wav","bars":4}
+//!           {"cmd":"export_midi","directory":"/tmp/omaloop"}
 //!           {"cmd":"dump"}
 //! stdout -> {"event":"step","index":n}   {"event":"state",...}
 //!           {"event":"code","code":..}      {"event":"library","names":[..]}
 //!           {"event":"exported","path":..}  {"event":"error","message":..}
+//!           {"event":"midi_exported","path":..}
 //!
 //! Loop code: 48 bytes, base64url. v1 layout: [0]=1, [1..9)=4 drum masks u16 LE,
 //! [9..41)=32 MIDI notes (bass then lead), [41]=bpm-40, [42]=swing, [43..47)=
@@ -41,11 +44,15 @@ use std::io::{BufRead, Write};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
 
+mod midi_export;
 mod video;
 
 const STEPS: usize = 16;
 const DRUMS: [&str; 4] = ["kick", "snare", "hat", "ohat"];
 const NOTE_TRACKS: [&str; 2] = ["bass", "lead"];
+const TRACK_ROWS: usize = DRUMS.len() + NOTE_TRACKS.len();
+const MIN_VELOCITY: u8 = 1;
+const MAX_VELOCITY: u8 = 127;
 const PRESETS: [&str; 4] = ["y2k", "acid", "minimal", "breaks"];
 /// A minor pentatonic plus the 2nd and 6th: enough colour, never wrong.
 const SCALE: [u8; 7] = [0, 2, 3, 5, 7, 8, 10];
@@ -53,10 +60,48 @@ const MAJOR: [u8; 7] = [0, 2, 4, 5, 7, 9, 11];
 const DORIAN: [u8; 7] = [0, 2, 3, 5, 7, 9, 10];
 const DELAY_MAX: usize = 96_000;
 
+//////////////////////////////////////////////////////////////////////////////
+// Playback timing shared with MIDI export
+//
+// Swing delays odd steps and leaves the length of each pair intact. The
+// voice lifetimes cap how long a hit rings without a retrigger or choke.
+//////////////////////////////////////////////////////////////////////////////
+const KICK_SECONDS: f32 = 0.7;
+const SNARE_SECONDS: f32 = 0.3;
+const CLOSED_HAT_ROW: usize = 2;
+const OPEN_HAT_ROW: usize = 3;
+const CLOSED_HAT_SECONDS: f32 = 0.12;
+const OPEN_HAT_SECONDS: f32 = 0.5;
+const BASS_SECONDS: f32 = 0.4;
+const LEAD_SECONDS: f32 = 0.7;
+
+//////////////////////////////////////////////////////////////////////////////
+// Bass and lead pitch limits
+//
+// These ranges match the panel's lowest and highest pads and include the
+// pitches used by presets and generated loops. The loop's key shift adds
+// at most 11 semitones, so every accepted note fits in a MIDI file.
+//////////////////////////////////////////////////////////////////////////////
+const NOTE_RANGES: [(u64, u64); NOTE_TRACKS.len()] = [(21, 67), (45, 91)];
+
+fn validate_note(row: usize, step: usize, note: Option<u64>) -> Result<u8, String> {
+    let (lowest, highest) = NOTE_RANGES[row];
+    note.filter(|note| *note == 0 || (lowest..=highest).contains(note))
+        .map(|note| note as u8)
+        .ok_or_else(|| {
+            format!(
+                "Invalid note at {} step {}: expected a rest (0) or a pitch from {lowest} to {highest}",
+                NOTE_TRACKS[row],
+                step + 1
+            )
+        })
+}
+
 #[derive(Clone, Debug)]
 struct Pattern {
     drums: [[bool; STEPS]; 4],
     notes: [[u8; STEPS]; 2],
+    velocities: [[u8; STEPS]; TRACK_ROWS],
     bpm: f32,
     swing: f32,
     volume: f32,
@@ -69,10 +114,45 @@ struct Pattern {
 }
 
 impl Pattern {
+    //////////////////////////////////////////////////////////////////////////
+    // Per-step velocity
+    //
+    // Rows follow the grid order. Empty steps carry the default so adding
+    // a note always starts at full velocity, even after deleting a quiet hit.
+    //////////////////////////////////////////////////////////////////////////
+    fn step_active(&self, row: usize, step: usize) -> bool {
+        if row < DRUMS.len() {
+            self.drums[row][step]
+        } else {
+            self.notes[row - DRUMS.len()][step] != 0
+        }
+    }
+
+    fn adjust_velocity(&mut self, row: usize, step: usize, change: i32) -> u8 {
+        let current = self.velocities[row][step];
+        // Use zero as the bottom of the adjustment scale so the quietest
+        // hit steps back up to 10%. MIDI reserves velocity zero for note off.
+        let percent = if current == MIN_VELOCITY {
+            0
+        } else {
+            velocity_percent(current)
+        };
+        let target = (percent + change).clamp(0, 100);
+        let velocity = ((target * i32::from(MAX_VELOCITY) + 50) / 100)
+            .max(i32::from(MIN_VELOCITY)) as u8;
+        self.velocities[row][step] = velocity;
+        velocity
+    }
+
+    fn swing_offset(&self) -> f32 {
+        self.swing * 0.5
+    }
+
     fn blank(name: &str, bpm: f32) -> Self {
         Pattern {
             drums: [[false; STEPS]; 4],
             notes: [[0; STEPS]; 2],
+            velocities: [[MAX_VELOCITY; STEPS]; TRACK_ROWS],
             bpm,
             swing: 0.0,
             volume: 0.8,
@@ -158,22 +238,43 @@ impl Pattern {
             "transpose": self.transpose,
             "kick": self.drums[0], "snare": self.drums[1], "hat": self.drums[2], "ohat": self.drums[3],
             "bass": self.notes[0], "lead": self.notes[1],
+            "velocities": self.velocities,
         })
     }
 
-    /// Apply any subset of pattern fields from a JSON object (load / state file).
-    fn merge(&mut self, v: &Value) {
+    /// Check all supplied notes before changing any part of the current loop.
+    fn merge(&mut self, v: &Value) -> Result<(), String> {
+        let mut notes = self.notes;
+        for (row, name) in NOTE_TRACKS.iter().enumerate() {
+            if let Some(steps) = v[name].as_array() {
+                for (step, value) in steps.iter().take(STEPS).enumerate() {
+                    notes[row][step] = validate_note(row, step, value.as_u64())?;
+                }
+            }
+        }
+        self.notes = notes;
         for (i, name) in DRUMS.iter().enumerate() {
             if let Some(arr) = v[name].as_array() {
                 for (j, x) in arr.iter().take(STEPS).enumerate() {
                     self.drums[i][j] = x.as_bool().unwrap_or(false);
+                    self.velocities[i][j] = MAX_VELOCITY;
                 }
             }
         }
         for (i, name) in NOTE_TRACKS.iter().enumerate() {
             if let Some(arr) = v[name].as_array() {
-                for (j, x) in arr.iter().take(STEPS).enumerate() {
-                    self.notes[i][j] = x.as_u64().unwrap_or(0).min(127) as u8;
+                self.velocities[DRUMS.len() + i][..arr.len().min(STEPS)].fill(MAX_VELOCITY);
+            }
+        }
+        if let Some(rows) = v["velocities"].as_array() {
+            for (row, steps) in rows.iter().take(TRACK_ROWS).enumerate() {
+                let Some(steps) = steps.as_array() else { continue };
+                for (step, value) in steps.iter().take(STEPS).enumerate() {
+                    if self.step_active(row, step) {
+                        self.velocities[row][step] = value.as_u64()
+                            .filter(|v| (u64::from(MIN_VELOCITY)..=u64::from(MAX_VELOCITY)).contains(v))
+                            .map_or(MAX_VELOCITY, |v| v as u8);
+                    }
                 }
             }
         }
@@ -191,6 +292,7 @@ impl Pattern {
         if let Some(s) = v["preset"].as_str() {
             self.preset = s.to_string();
         }
+        Ok(())
     }
 
     fn to_code(&self) -> String {
@@ -225,7 +327,7 @@ impl Pattern {
         }
         for (t, notes) in p.notes.iter_mut().enumerate() {
             for (i, n) in notes.iter_mut().enumerate() {
-                *n = b[9 + t * STEPS + i].min(127);
+                *n = validate_note(t, i, Some(u64::from(b[9 + t * STEPS + i])))?;
             }
         }
         p.bpm = 40.0 + b[41] as f32;
@@ -403,13 +505,22 @@ fn safe_name(name: &str) -> Option<String> {
     if n.is_empty() || n.len() > 48 { None } else { Some(n) }
 }
 
+fn velocity_percent(velocity: u8) -> i32 {
+    (i32::from(velocity) * 100 + i32::from(MAX_VELOCITY) / 2) / i32::from(MAX_VELOCITY)
+}
+
+fn track_row(name: &str) -> Option<usize> {
+    DRUMS.iter().chain(NOTE_TRACKS.iter()).position(|track| *track == name)
+}
+
 #[derive(Clone, Copy)]
 struct Voice {
     age: f32,
     active: bool,
+    gain: f32,
 }
 
-const OFF: Voice = Voice { age: 1e9, active: false };
+const OFF: Voice = Voice { age: 1e9, active: false, gain: 0.0 };
 
 struct Engine {
     pattern: Pattern,
@@ -476,7 +587,7 @@ impl Engine {
 
     /// Swing lengthens even 16ths and shortens odd ones; pairs still sum to two steps.
     fn this_step_len(&self) -> f32 {
-        let s = self.pattern.swing * 0.5;
+        let s = self.pattern.swing_offset();
         let base = self.step_len();
         if self.step % 2 == 0 { base * (1.0 + s) } else { base * (1.0 - s) }
     }
@@ -493,29 +604,33 @@ impl Engine {
     }
 
     fn trigger_step(&mut self) {
-        let p = self.pattern.clone();
-        let on = Voice { age: 0.0, active: true };
+        let p = &self.pattern;
+        let voice = |row: usize| Voice {
+            age: 0.0,
+            active: true,
+            gain: f32::from(p.velocities[row][self.step]) / f32::from(MAX_VELOCITY),
+        };
         if p.drums[0][self.step] {
-            self.kick = on;
+            self.kick = voice(0);
         }
         if p.drums[1][self.step] {
-            self.snare = on;
+            self.snare = voice(1);
         }
-        if p.drums[2][self.step] {
-            self.hat = on;
+        if p.drums[CLOSED_HAT_ROW][self.step] {
+            self.hat = voice(CLOSED_HAT_ROW);
             self.ohat = OFF; // closed hat chokes the open hat
         }
-        if p.drums[3][self.step] {
-            self.ohat = on;
+        if p.drums[OPEN_HAT_ROW][self.step] {
+            self.ohat = voice(OPEN_HAT_ROW);
         }
         let b = p.notes[0][self.step];
         if b > 0 {
-            self.bass = on;
+            self.bass = voice(DRUMS.len());
             self.bass_freq = Self::midi_hz(b + p.transpose);
         }
         let l = p.notes[1][self.step];
         if l > 0 {
-            self.lead = on;
+            self.lead = voice(DRUMS.len() + 1);
             self.lead_freq = Self::midi_hz(l + p.transpose);
         }
         self.emit(json!({"event": "step", "index": self.step}));
@@ -544,30 +659,30 @@ impl Engine {
             let t = self.kick.age;
             let f = 48.0 + 110.0 * (-t * 38.0).exp();
             let tail = 6.0 + 6.0 * (1.0 - sub);
-            dry += (2.0 * PI * f * t).sin() * (-t * tail).exp() * 0.95;
+            dry += (2.0 * PI * f * t).sin() * (-t * tail).exp() * 0.95 * self.kick.gain;
             self.kick.age += dt;
-            self.kick.active = t < 0.7;
+            self.kick.active = t < KICK_SECONDS;
         }
         if self.snare.active {
             let t = self.snare.age;
             let n = self.white();
-            dry += (n * 0.55 + (2.0 * PI * 185.0 * t).sin() * 0.3) * (-t * 17.0).exp() * 0.6;
+            dry += (n * 0.55 + (2.0 * PI * 185.0 * t).sin() * 0.3) * (-t * 17.0).exp() * 0.6 * self.snare.gain;
             self.snare.age += dt;
-            self.snare.active = t < 0.3;
+            self.snare.active = t < SNARE_SECONDS;
         }
         if self.hat.active {
             let t = self.hat.age;
             let n = self.white();
-            dry += n * (-t * 85.0).exp() * 0.22;
+            dry += n * (-t * 85.0).exp() * 0.22 * self.hat.gain;
             self.hat.age += dt;
-            self.hat.active = t < 0.12;
+            self.hat.active = t < CLOSED_HAT_SECONDS;
         }
         if self.ohat.active {
             let t = self.ohat.age;
             let n = self.white();
-            dry += n * (-t * 9.0).exp() * 0.16;
+            dry += n * (-t * 9.0).exp() * 0.16 * self.ohat.gain;
             self.ohat.age += dt;
-            self.ohat.active = t < 0.5;
+            self.ohat.active = t < OPEN_HAT_SECONDS;
         }
         if self.bass.active {
             let t = self.bass.age;
@@ -577,9 +692,9 @@ impl Engine {
             let env = (-t * 9.0).exp();
             let alpha = (0.03 + (0.15 + cutoff * 0.5) * env).min(0.99);
             self.bass_lp += alpha * (saw - self.bass_lp);
-            dry += (self.bass_lp * 0.6 + sine * 0.5 * sub) * env * 0.7;
+            dry += (self.bass_lp * 0.6 + sine * 0.5 * sub) * env * 0.7 * self.bass.gain;
             self.bass.age += dt;
-            self.bass.active = t < 0.4;
+            self.bass.active = t < BASS_SECONDS;
         }
         if self.lead.active {
             let t = self.lead.age;
@@ -593,11 +708,11 @@ impl Engine {
             let env = (-t * 5.5).exp();
             let alpha = (0.02 + cutoff * 0.6 * env).min(0.99);
             self.lead_lp += alpha * (s / 3.0 - self.lead_lp);
-            let v = self.lead_lp * env * 0.45;
+            let v = self.lead_lp * env * 0.45 * self.lead.gain;
             dry += v;
             send += v;
             self.lead.age += dt;
-            self.lead.active = t < 0.7;
+            self.lead.active = t < LEAD_SECONDS;
         }
 
         // dotted-eighth delay on the lead, feedback 0.45
@@ -647,6 +762,9 @@ impl Engine {
                 let i = cmd["index"].as_u64().map(|i| i as usize).filter(|i| *i < STEPS);
                 if let (Some(t), Some(i)) = (t, i) {
                     self.pattern.drums[t][i] = cmd["on"].as_bool().unwrap_or(!self.pattern.drums[t][i]);
+                    if !self.pattern.drums[t][i] {
+                        self.pattern.velocities[t][i] = MAX_VELOCITY;
+                    }
                     return true;
                 }
                 false
@@ -654,33 +772,64 @@ impl Engine {
             Some("note") => {
                 let t = NOTE_TRACKS.iter().position(|t| Some(*t) == cmd["track"].as_str());
                 let i = cmd["index"].as_u64().map(|i| i as usize).filter(|i| *i < STEPS);
-                let n = cmd["note"].as_u64().filter(|n| *n < 128);
-                if let (Some(t), Some(i), Some(n)) = (t, i, n) {
-                    self.pattern.notes[t][i] = n as u8;
+                if let (Some(t), Some(i)) = (t, i) {
+                    let n = match validate_note(t, i, cmd["note"].as_u64()) {
+                        Ok(note) => note,
+                        Err(message) => {
+                            self.emit(json!({"event": "error", "message": message}));
+                            return false;
+                        }
+                    };
+                    self.pattern.notes[t][i] = n;
+                    if n == 0 {
+                        self.pattern.velocities[DRUMS.len() + t][i] = MAX_VELOCITY;
+                    }
                     return true;
                 }
                 false
             }
+            Some("velocity") => {
+                let row = cmd["track"].as_str().and_then(track_row);
+                let step = cmd["index"].as_u64().filter(|&step| step < STEPS as u64);
+                let direction = cmd["direction"].as_i64().filter(|&dir| dir == -1 || dir == 1);
+                let (Some(row), Some(step), Some(direction)) = (row, step, direction) else {
+                    return false;
+                };
+                let step = step as usize;
+                if !self.pattern.step_active(row, step) {
+                    return false;
+                }
+                let previous = self.pattern.velocities[row][step];
+                let velocity = self.pattern.adjust_velocity(row, step, direction as i32 * 10);
+                self.emit(json!({
+                    "event": "velocity", "row": row, "index": step,
+                    "percent": velocity_percent(velocity),
+                }));
+                velocity != previous
+            }
             Some("clear") => {
                 match cmd["track"].as_str() {
                     Some(name) => {
-                        if let Some(t) = DRUMS.iter().position(|d| *d == name) {
-                            self.pattern.drums[t] = [false; STEPS];
-                        } else if let Some(t) = NOTE_TRACKS.iter().position(|d| *d == name) {
-                            self.pattern.notes[t] = [0; STEPS];
+                        let Some(row) = track_row(name) else { return false };
+                        if row < DRUMS.len() {
+                            self.pattern.drums[row] = [false; STEPS];
                         } else {
-                            return false;
+                            self.pattern.notes[row - DRUMS.len()] = [0; STEPS];
                         }
+                        self.pattern.velocities[row] = [MAX_VELOCITY; STEPS];
                     }
                     None => {
                         self.pattern.drums = [[false; STEPS]; 4];
                         self.pattern.notes = [[0; STEPS]; 2];
+                        self.pattern.velocities = [[MAX_VELOCITY; STEPS]; TRACK_ROWS];
                     }
                 }
                 true
             }
             Some("random") => {
                 let name = cmd["track"].as_str().unwrap_or("");
+                let Some(row) = track_row(name) else { return false };
+                self.pattern.velocities[row] = [MAX_VELOCITY; STEPS];
                 if let Some(t) = DRUMS.iter().position(|d| *d == name) {
                     let density = [0.35, 0.2, 0.55, 0.15][t];
                     for i in 0..STEPS {
@@ -733,8 +882,13 @@ impl Engine {
                         }
                     }
                 }
-                self.pattern.merge(cmd);
-                true
+                match self.pattern.merge(cmd) {
+                    Ok(()) => true,
+                    Err(message) => {
+                        self.emit(json!({"event": "error", "message": message}));
+                        false
+                    }
+                }
             }
             Some("generate") => {
                 let f = |k: &str, d: f32| cmd[k].as_f64().map(|x| x as f32).unwrap_or(d).clamp(0.0, 1.0);
@@ -764,11 +918,14 @@ impl Engine {
                 let (Some(dir), Some(name)) = (self.library.clone(), cmd["name"].as_str().and_then(safe_name)) else { return false };
                 match std::fs::read_to_string(dir.join(format!("{name}.json"))).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
                     Some(v) => {
-                        let volume = self.pattern.volume;
-                        self.pattern = Pattern::blank(&name, 138.0);
-                        self.pattern.merge(&v);
-                        self.pattern.preset = name;
-                        self.pattern.volume = volume;
+                        let mut pattern = Pattern::blank(&name, 138.0);
+                        if let Err(message) = pattern.merge(&v) {
+                            self.emit(json!({"event": "error", "message": message}));
+                            return false;
+                        }
+                        pattern.preset = name;
+                        pattern.volume = self.pattern.volume;
+                        self.pattern = pattern;
                         true
                     }
                     None => { self.emit(json!({"event": "error", "message": format!("no saved loop named {name}")})); false }
@@ -797,6 +954,25 @@ impl Engine {
                     let msg = match render(&path, bars, Some(pattern)) {
                         Ok(()) => json!({"event": "exported", "path": path, "bars": bars}),
                         Err(e) => json!({"event": "error", "message": format!("export failed: {e}")}),
+                    };
+                    if let Some(tx) = events {
+                        let _ = tx.send(msg);
+                    }
+                });
+                false
+            }
+            Some("export_midi") => {
+                let Some(directory) = cmd["directory"].as_str().filter(|dir| !dir.is_empty()) else {
+                    self.emit(json!({"event": "error", "message": "MIDI export needs a destination folder"}));
+                    return false;
+                };
+                let directory = std::path::PathBuf::from(directory);
+                let pattern = self.pattern.clone();
+                let events = self.events.clone();
+                std::thread::spawn(move || {
+                    let msg = match midi_export::export(&pattern, &directory) {
+                        Ok(path) => json!({"event": "midi_exported", "path": path}),
+                        Err(message) => json!({"event": "error", "message": message}),
                     };
                     if let Some(tx) = events {
                         let _ = tx.send(msg);
@@ -888,9 +1064,17 @@ fn main() {
     }
     if let Some(path) = arg_after(&args, "--render") {
         let bars = arg_after(&args, "--bars").and_then(|b| b.parse().ok()).unwrap_or(2);
-        let pattern = arg_after(&args, "--code")
-            .and_then(|c| Pattern::from_code(&c).ok())
-            .or_else(|| arg_after(&args, "--preset").and_then(|p| Pattern::preset(&p)));
+        let pattern = if let Some(code) = arg_after(&args, "--code") {
+            match Pattern::from_code(&code) {
+                Ok(pattern) => Some(pattern),
+                Err(message) => {
+                    eprintln!("{message}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            arg_after(&args, "--preset").and_then(|p| Pattern::preset(&p))
+        };
         match render(&path, bars, pattern) {
             Ok(()) => eprintln!("rendered {bars} bars to {path}"),
             Err(e) => {
@@ -915,7 +1099,10 @@ fn main() {
         engine.lock().library = std::path::Path::new(p).parent().map(|d| d.join("patterns"));
         if let Ok(text) = std::fs::read_to_string(p) {
             if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                engine.lock().pattern.merge(&v);
+                let mut engine = engine.lock();
+                if let Err(message) = engine.pattern.merge(&v) {
+                    engine.emit(json!({"event": "error", "message": message}));
+                }
             }
         }
     }
@@ -959,5 +1146,38 @@ fn main() {
                 save_state(p, &pattern);
             }
         }
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Pattern loading tests
+//
+// Saved patterns and share codes both carry raw pitch numbers. Check that
+// the editor's limits survive a round trip and that a bad load is atomic.
+//////////////////////////////////////////////////////////////////////////////
+#[cfg(test)]
+mod pattern_loading_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_editor_pitch_limits_and_rejects_invalid_loaded_notes() {
+        let mut pattern = Pattern::blank("test", 120.0);
+        pattern
+            .merge(&json!({"bass": [21, 67], "lead": [45, 91], "transpose": 11}))
+            .unwrap();
+        let restored = Pattern::from_code(&pattern.to_code()).unwrap();
+        assert_eq!(restored.notes, pattern.notes);
+        assert_eq!(restored.transpose, 11);
+
+        let original = pattern.to_json(false);
+        let message = pattern
+            .merge(&json!({"kick": [true], "bass": [33], "lead": [57, 127], "bpm": 90}))
+            .unwrap_err();
+        assert!(message.contains("lead step 2"));
+        assert_eq!(pattern.to_json(false), original);
+
+        pattern.notes[0][0] = 68;
+        let message = Pattern::from_code(&pattern.to_code()).unwrap_err();
+        assert!(message.contains("bass step 1"));
     }
 }
